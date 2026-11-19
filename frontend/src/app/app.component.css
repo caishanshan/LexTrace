@@ -1,0 +1,183 @@
+:host {
+    display: block
+}
+
+:root {
+    font-family: system-ui, sans-serif;
+    color: #172e39;
+    background: #f4f7f7;
+    line-height: 1.6
+}
+
+* {
+    box-sizing: border-box
+}
+
+main {
+    max-width: 1440px;
+    margin: auto;
+    padding: 40px 28px
+}
+
+header {
+    margin-bottom: 32px
+}
+
+small {
+    letter-spacing: .1em;
+    color: #267766
+}
+
+h1 {
+    font-size: 36px;
+    margin: 8px 0
+}
+
+h2 {
+    font-size: 18px;
+    margin-top: 0
+}
+
+.layout {
+    display: grid;
+    grid-template-columns: 250px minmax(320px, 1fr) 300px;
+    gap: 20px
+}
+
+section,
+aside {
+    background: white;
+    border: 1px solid #dbe5e5;
+    border-radius: 14px;
+    padding: 22px
+}
+
+label {
+    display: block;
+    font-size: 14px
+}
+
+input,
+textarea,
+select {
+    display: block;
+    width: 100%;
+    margin: 8px 0 14px;
+    padding: 10px;
+    border: 1px solid #cad8d8;
+    border-radius: 6px
+}
+
+textarea {
+    min-height: 90px;
+    resize: vertical
+}
+
+button {
+    background: #146c5c;
+    color: white;
+    border: 0;
+    border-radius: 6px;
+    padding: 10px 16px;
+    cursor: pointer
+}
+
+button:disabled {
+    opacity: .5;
+    cursor: wait
+}
+
+.hint,
+.status,
+header p {
+    color: #60747a;
+    font-size: 14px
+}
+
+.messages {
+    min-height: 280px;
+    max-height: 55vh;
+    overflow: auto;
+    margin-bottom: 24px
+}
+
+.message {
+    border-bottom: 1px solid #e7eded;
+    padding: 14px 0;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere
+}
+
+.message.user {
+    background: #f6faf8;
+    padding: 14px
+}
+
+.message p {
+    white-space: pre-wrap
+}
+
+.citation {
+    display: block;
+    margin: 8px 0;
+    text-align: left;
+    background: #e7f4ee;
+    color: #166653;
+    font-size: 13px
+}
+
+.feedback {
+    background: #eff3f3;
+    color: #385154;
+    margin: 8px 8px 0 0;
+    font-size: 12px
+}
+
+.feedback-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px
+}
+
+.feedback.selected {
+    background: #146c5c;
+    color: white
+}
+
+.feedback-status,
+.feedback-error {
+    font-size: 12px;
+    margin: 8px 0
+}
+
+.feedback-status {
+    color: #60747a
+}
+
+.feedback-error {
+    color: #a32626
+}
+
+.source {
+    font-size: 14px;
+    overflow-wrap: anywhere
+}
+
+.source p {
+    white-space: pre-wrap
+}
+
+@media(max-width:1000px) {
+    .layout {
+        grid-template-columns: 1fr
+    }
+
+    main {
+        padding: 20px
+    }
+
+    h1 {
+        font-size: 28px
+    }
+}

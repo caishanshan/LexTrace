@@ -1,0 +1,63 @@
+<main>
+  <header><small>TRACEABLE KNOWLEDGE</small>
+    <h1>每个答案，都有出处。</h1>
+    <p>{{ mode }}</p>
+  </header>
+  <div class="layout">
+    <aside>
+      <h2>知识库</h2><label class="upload">上传文档<input type="file" accept=".md,.txt,.pdf,.docx"
+          (change)="upload($any($event.target).files[0])"></label>
+      <p class="status">{{ uploadStatus }}</p><label>检索范围<select [(ngModel)]="selectedDocument">
+          <option value="">全部文档</option>
+          <option *ngFor="let document of documents" [value]="document.doc_id">{{ document.name }} · {{
+            document.chunk_count }} 片段</option>
+        </select></label>
+      <p class="hint">支持 MD、TXT、文本型 PDF 和 DOCX。</p>
+    </aside>
+    <section>
+      <h2>文档问答</h2>
+      <div class="messages">
+        <p *ngIf="!messages.length" class="hint">先上传文档，再尝试提问：“差旅报销需要哪些材料？”</p>
+        <article *ngFor="let message of messages" [class.user]="message.role === 'user'" class="message"><b>{{
+            message.role === 'user' ? '你' : '助手' }}</b>
+          <p>{{ message.text }}</p>
+          <ng-container *ngIf="message.result as result">
+            <button
+              *ngFor="let citation of result.citations" class="citation" (click)="showSource(citation)">{{
+              citation.document_name }} / {{ citation.clause || citation.chapter || '正文' }} / 逻辑页 {{ citation.page
+              }}
+            </button>
+            <div class="feedback-actions" role="group" aria-label="回答反馈">
+              <button class="feedback" [class.selected]="feedbackStates[result.request_id]?.rating === 'up'"
+                [disabled]="feedbackStates[result.request_id]?.submitting"
+                (click)="feedback(result, 'up')">
+                {{ feedbackStates[result.request_id]?.rating === 'up' ? '✓ 有帮助' : '有帮助' }}
+              </button>
+              <button class="feedback" [class.selected]="feedbackStates[result.request_id]?.rating === 'down'"
+                [disabled]="feedbackStates[result.request_id]?.submitting"
+                (click)="feedback(result, 'down')">
+                {{ feedbackStates[result.request_id]?.rating === 'down' ? '✓ 需改进' : '需改进' }}
+              </button>
+              <span *ngIf="feedbackStates[result.request_id]?.submitting" class="feedback-status" role="status">正在提交…</span>
+              <span *ngIf="feedbackStates[result.request_id]?.error as feedbackError" class="feedback-error" role="alert">{{ feedbackError }}</span>
+            </div>
+          </ng-container>
+        </article>
+      </div>
+      <form (ngSubmit)="ask()"><label for="question">你的问题</label><textarea id="question" name="question"
+          [(ngModel)]="question" maxlength="2000" placeholder="输入与知识库有关的问题…" required></textarea><button
+          [disabled]="busy">发送问题</button></form>
+    </section>
+    <aside>
+      <h2>引用原文</h2>
+      <div *ngIf="source as currentSource; else emptySource" class="source"><b>{{ currentSource.document_name }}</b>
+        <p>{{ currentSource.chapter }} {{ currentSource.clause }}</p><small>生效日期：{{ currentSource.effective_date ||
+          '未标注' }} · 逻辑页 {{ currentSource.page }}</small>
+        <hr>
+        <p>{{ currentSource.text }}</p>
+      </div><ng-template #emptySource>
+        <p class="hint">点击答案下方的引用，查看条款及来源。</p>
+      </ng-template>
+    </aside>
+  </div>
+</main>

@@ -1,0 +1,17 @@
+.venv/
+.venv-local/
+frontend/.angular/
+frontend/node_modules/
+frontend/dist/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.env
+.DS_Store
+data/
+data/corpus/raw/
+data/corpus/txt/
+data/corpus/download-report.json
+evaluation/results/
