@@ -12,6 +12,7 @@ class Chunk(BaseModel):
     clause: str = ""
     page: int = 1
     effective_date: str = ""
+    parent_text: str = ""
 
 
 class Hit(BaseModel):
@@ -27,12 +28,15 @@ class Turn(BaseModel):
 class ChatRequest(BaseModel):
     question: str = Field(min_length=1, max_length=2000, pattern=r"\S")
     doc_id: str | None = None
+    document_name: str | None = None
+    chapter: str | None = None
+    effective_date_from: str | None = Field(default=None, max_length=32)
     summary: str = Field(default="", max_length=2000)
     history: list[Turn] = Field(default_factory=list, max_length=3)
 
 
 class ModelAnswer(BaseModel):
-    answer: str = Field(min_length=1, max_length=12000)
+    answer: str = Field(default="", max_length=12000)
     citations: list[str] = Field(default_factory=list, max_length=20)
     insufficient: bool = False
 

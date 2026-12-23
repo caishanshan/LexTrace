@@ -174,14 +174,41 @@ class Retriever:
         finally:
             self.invalidate_cache(doc_ids)
 
-    def search(self, question: str, doc_id: str | None = None,
-               variant: str = "rerank") -> list[Hit]:
-        """执行 BM25/向量召回、排名融合及可选重排。
+    @staticmethod
+    def _matches_filters(
+        chunk: Chunk,
+        document_name: str | None = None,
+        chapter: str | None = None,
+        effective_date_from: str | None = None,
+    ) -> bool:
+        """按文档名、章节和生效日期下限过滤片段元数据。"""
+        if document_name and chunk.document_name != document_name:
+            return False
+        if chapter and chapter not in chunk.chapter:
+            return False
+        return not (
+            effective_date_from
+            and (not chunk.effective_date or chunk.effective_date < effective_date_from)
+        )
+
+    def search(
+        self,
+        question: str,
+        doc_id: str | None = None,
+        variant: str = "rerank",
+        document_name: str | None = None,
+        chapter: str | None = None,
+        effective_date_from: str | None = None,
+    ) -> list[Hit]:
+        """执行 BM25/向量召回、排名融合、元数据预过滤及可选重排。
 
         Args:
             question: 用户问题或改写后的检索查询。
             doc_id: 可选的文档 ID；提供时只检索该文档的片段。
-            variant: 检索方案；``vector`` 仅用向量结果，``rerank`` 使用融合并在真实模式重排。
+            variant: 检索方案；支持 ``vector``、``hybrid`` 和 ``rerank``。
+            document_name: 可选的精确文件名过滤。
+            chapter: 可选的章节子串过滤。
+            effective_date_from: 可选的生效日期下限过滤（YYYY-MM-DD）。
 
         Returns:
             按最终相关性排序、最多包含 ``top_n`` 个结果的命中列表。
@@ -191,31 +218,50 @@ class Retriever:
         index = self._get_bm25_index(doc_id)
         if index is None:
             return []
+        has_filter = bool(document_name or chapter or effective_date_from)
+        if has_filter:
+            allowed_indices = [
+                i for i, chunk in enumerate(index.chunks)
+                if self._matches_filters(chunk, document_name, chapter, effective_date_from)
+            ]
+            if not allowed_indices:
+                return []
+            allowed_ids = {index.chunks[i].chunk_id for i in allowed_indices}
+        else:
+            allowed_indices = list(range(len(index.chunks)))
+            allowed_ids = set(index.by_id)
         chunks, by_id = index.chunks, index.by_id
         query = tokens(question)
         with self._lock:
             scores = index.bm25.get_scores(query)
         lexical = [chunks[i].chunk_id for i in sorted(
-            range(len(chunks)), key=lambda i: scores[i], reverse=True
+            allowed_indices, key=lambda i: scores[i], reverse=True
         )[:self.settings.recall_k]]
         semantic: list[str] = []
         semantic_scores: dict[str, float] = {}
         if self.collection is not None:
             vector = self.encoder.encode(["为这个句子生成表示以用于检索相关文章：" + question],
                                          normalize_embeddings=True).tolist()
+            # 元数据预过滤时放大向量召回窗口，兼容已有未写入扩展 metadata 的 Chroma 集合。
+            n_results = (
+                min(len(chunks), max(self.settings.recall_k * 5, len(allowed_ids)))
+                if has_filter else min(self.settings.recall_k, len(chunks))
+            )
             with self._lock:
                 result = self.collection.query(
                     query_embeddings=vector,
-                    n_results=min(self.settings.recall_k, len(chunks)),
+                    n_results=n_results,
                     include=["distances"],
                     **({"where": {"doc_id": doc_id}} if doc_id else {}),
                 )
             distances = (result.get("distances") or [[]])[0]
             for pos, cid in enumerate(result["ids"][0]):
-                if cid in by_id:
+                if cid in allowed_ids:
                     semantic.append(cid)
                     dist = float(distances[pos]) if pos < len(distances) else 0.0
                     semantic_scores[cid] = 1.0 / (1.0 + max(0.0, dist))
+                    if len(semantic) >= self.settings.recall_k:
+                        break
         elif variant != "rerank":
             raise ValueError("demo 模式不支持真实向量/混合检索对比")
         if variant == "vector":

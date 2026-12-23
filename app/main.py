@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
@@ -36,17 +36,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         finally:
             app.state.generator.close()
 
-    app = FastAPI(title="可溯源知识库问答", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="LexTrace 可溯源知识库问答", version="0.1.0", lifespan=lifespan)
+    router = APIRouter()
 
-    @app.get("/health")
+    @router.get("/health")
     def health():
         return {"status": "ok", "mode": settings.app_mode}
 
-    @app.get("/documents")
+    @router.get("/documents")
     def documents():
         return app.state.store.documents()
 
-    @app.post("/documents", status_code=201)
+    @router.post("/documents", status_code=201)
     async def upload(file: Annotated[UploadFile, File()], effective_date: Annotated[str, Form()] = ""):
         try:
             content = await file.read(settings.max_upload_mb * 1024 * 1024 + 1)
@@ -74,26 +75,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(503, "索引服务暂时不可用，文档未完成入库") from exc
         return {"doc_id": chunks[0].doc_id, "name": name, "chunk_count": len(chunks)}
 
-    @app.get("/documents/{doc_id}")
+    @router.get("/documents/{doc_id}")
     def document(doc_id: str):
         chunks = app.state.store.chunks(doc_id)
         if not chunks:
             raise HTTPException(404, "文档不存在")
         return {"doc_id": doc_id, "chunks": chunks}
 
-    @app.get("/chunks/{chunk_id}")
+    @router.get("/chunks/{chunk_id}")
     def chunk(chunk_id: str):
         result = app.state.store.get(chunk_id)
         if result is None:
             raise HTTPException(404, "片段不存在")
         return result
 
-    @app.post("/feedback", status_code=201)
+    @router.post("/feedback", status_code=201)
     def feedback(body: Feedback):
         app.state.store.feedback(body)
         return {"saved": True}
 
-    @app.post("/chat")
+    @router.post("/chat")
     async def chat(body: ChatRequest):
         def event(name: str, payload):
             return f"event: {name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
@@ -112,6 +113,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         return StreamingResponse(generate(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+    app.include_router(router)
+    # 兼容直接通过 FastAPI 托管 Angular 构建产物时前端发出的 /api/* 请求。
+    app.include_router(router, prefix="/api", include_in_schema=False)
 
     frontend_root = Path(__file__).resolve().parent.parent / "frontend"
     angular_dist = frontend_root / "dist" / "traceable-rag" / "browser"

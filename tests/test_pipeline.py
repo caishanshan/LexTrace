@@ -49,7 +49,9 @@ def test_persistence_filter_and_citation_validation(tmp_path):
 def test_api_upload_sse_source_feedback(tmp_path):
     with TestClient(create_app(settings(tmp_path))) as client:
         assert client.get('/health').json()['mode'] == 'demo'
+        assert client.get('/api/health').json()['mode'] == 'demo'
         assert client.get('/').status_code == 200
+        assert client.get('/api/documents').status_code == 200
         fixture = Path("examples/internal_company_policies.md").read_bytes()
         response = client.post('/documents', files={'file': ('制度.md', fixture)})
         assert response.status_code == 201
@@ -174,3 +176,71 @@ def test_evaluation_metrics_helpers():
     assert reciprocal_rank([("other.txt", "第一条")], expected) == 0.0
     assert percentile([10, 20, 30, 40, 50], 0.95) == 50
     assert percentile([], 0.95) is None
+
+
+def test_parent_child_context_and_deduplication():
+    long_body = "甲" * 600 + "例外条款：经批准可豁免"
+    chunks = split_document("长制度.md", ("第一章 总则\n第一条 " + long_body + "\n第二条 简短条款").encode())
+    first_clause = [c for c in chunks if c.clause == "第一条"]
+    second_clause = [c for c in chunks if c.clause == "第二条"]
+    assert len(first_clause) >= 2
+    assert all("例外条款：经批准可豁免" in c.parent_text for c in first_clause)
+    assert second_clause[0].parent_text == ""
+
+    sources = Generator.build_sources([
+        Hit(chunk=first_clause[0], score=0.9),
+        Hit(chunk=first_clause[1], score=0.8),
+        Hit(chunk=second_clause[0], score=0.7),
+    ])
+    assert len(sources) == 2
+    assert "例外条款：经批准可豁免" in sources[0]["text"]
+    assert sources[0]["chunk_id"] == first_clause[0].chunk_id
+    assert "parent_text" not in sources[0]
+
+
+def test_metadata_prefiltering(tmp_path):
+    config = settings(tmp_path)
+    store = Store(tmp_path)
+    old_doc = split_document(
+        "old_policy.md",
+        "第一章 差旅\n第一条 报销标准为每人每天三百元".encode(),
+        effective_date="2020-01-01",
+    )
+    new_doc = split_document(
+        "new_policy.md",
+        "第一章 差旅\n第一条 报销标准为每人每天五百元\n第二章 安全\n第二条 泄露在一小时内报告".encode(),
+        effective_date="2025-06-01",
+    )
+    store.upsert(old_doc + new_doc)
+    retriever = Retriever(config, store)
+
+    hits_latest = retriever.search("报销标准", effective_date_from="2024-01-01")
+    assert hits_latest and all(h.chunk.document_name == "new_policy.md" for h in hits_latest)
+
+    hits_doc = retriever.search("报销标准", document_name="old_policy.md")
+    assert hits_doc and all(h.chunk.document_name == "old_policy.md" for h in hits_doc)
+
+    hits_chapter = retriever.search("报告", chapter="安全")
+    assert hits_chapter and all("安全" in h.chunk.chapter for h in hits_chapter)
+
+    assert retriever.search("报销标准", effective_date_from="2030-01-01") == []
+
+
+def test_insufficient_empty_answer_and_fenced_json(tmp_path):
+    config = settings(tmp_path)
+    store = Store(tmp_path)
+    chunks = split_document("制度.md", "第一条 报销需要发票".encode())
+    store.upsert(chunks)
+    retriever = Retriever(config, store)
+    generator = Generator(config, retriever)
+    hits = [Hit(chunk=chunks[0], score=0.9)]
+
+    empty_refusal = ModelAnswer.model_validate_json('{"answer":"","citations":[],"insufficient":true}')
+    res = generator.validate_answer(empty_refusal, hits)
+    assert res.refused and res.reason == "insufficient_evidence"
+
+    fenced = '```json\n{"answer":"需要发票","citations":["' + chunks[0].chunk_id + '"],"insufficient":false}\n```'
+    parsed = ModelAnswer.model_validate_json(generator._strip_json_fence(fenced))
+    ok = generator.validate_answer(parsed, hits)
+    assert not ok.refused and ok.answer == "需要发票"
+    generator.close()

@@ -60,15 +60,17 @@ def split_document(name: str, content: bytes, effective_date: str = "") -> list[
     chapter, clause = "", ""
 
     def flush(lines: list[str], page: int):
-        """将当前条款文本按长度切块，并为每块附加来源元数据。"""
+        """将当前条款文本按长度切块，并为长条款附加完整父级上下文。"""
         text = "\n".join(lines).strip()
+        # 长条款切为多个子块时保留整条原文（上限 2000 字）作为父级上下文，避免截断例外条款。
+        parent_text = text[:2000] if len(text) > 450 else ""
         start = 0
         while start < len(text):
             part = text[start:start + 450]
             chunks.append(Chunk(
                 chunk_id=f"{doc_id}-{len(chunks):04d}", doc_id=doc_id,
                 document_name=name, text=part, chapter=chapter, clause=clause,
-                page=page, effective_date=effective_date,
+                page=page, effective_date=effective_date, parent_text=parent_text,
             ))
             if start + 450 >= len(text):
                 break

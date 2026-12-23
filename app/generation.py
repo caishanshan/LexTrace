@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 import uuid
 
 import httpx
@@ -79,7 +80,13 @@ class Generator:
             if not isinstance(rewritten, str) or not rewritten.strip() or len(rewritten) > 2000:
                 raise ValueError("无效的查询改写结果")
             query = rewritten
-        return request, self.retriever.search(query, request.doc_id), usage
+        return request, self.retriever.search(
+            query,
+            request.doc_id,
+            document_name=request.document_name,
+            chapter=request.chapter,
+            effective_date_from=request.effective_date_from,
+        ), usage
 
     def refuse(self, reason: str) -> Answer:
         """构造统一格式的拒答结果。
@@ -93,6 +100,13 @@ class Generator:
         return Answer(request_id=uuid.uuid4().hex, answer="文档中未找到足够的相关内容。",
                       refused=True, reason=reason, mode=self.settings.app_mode)
 
+    @staticmethod
+    def _strip_json_fence(content: str) -> str:
+        """兼容模型在 JSON 外层包裹 ```json ... ``` 代码块的情况。"""
+        stripped = content.strip()
+        match = re.fullmatch(r"```(?:json)?\s*(.*?)\s*```", stripped, flags=re.DOTALL | re.IGNORECASE)
+        return match.group(1) if match else stripped
+
     def validate_answer(self, output: ModelAnswer, hits: list[Hit]) -> Answer:
         """校验模型答案的证据引用，并转换为 API 答案对象。
 
@@ -104,7 +118,7 @@ class Generator:
             引用有效的答案；证据不足或引用无效时返回拒答。
         """
         allowed = {hit.chunk.chunk_id: hit.chunk for hit in hits}
-        if output.insufficient:
+        if output.insufficient or not output.answer.strip():
             return self.refuse("insufficient_evidence")
         if not output.citations or any(cid not in allowed for cid in output.citations):
             return self.refuse("invalid_citations")
@@ -113,6 +127,26 @@ class Generator:
             citations=[allowed[cid] for cid in dict.fromkeys(output.citations)],
             confidence=max(hit.score for hit in hits), mode=self.settings.app_mode,
         )
+
+    @staticmethod
+    def build_sources(hits: list[Hit]) -> list[dict]:
+        """构造传给 LLM 的证据列表；长条款优先提供完整父级上下文并按条款去重。"""
+        sources: list[dict] = []
+        seen_parents: set[tuple[str, str, str]] = set()
+        for hit in hits:
+            chunk = hit.chunk
+            if chunk.parent_text:
+                parent_key = (chunk.doc_id, chunk.chapter, chunk.clause)
+                if parent_key in seen_parents:
+                    continue
+                seen_parents.add(parent_key)
+                sources.append({
+                    **chunk.model_dump(exclude={"parent_text"}),
+                    "text": chunk.parent_text,
+                })
+            else:
+                sources.append(chunk.model_dump(exclude={"parent_text"}))
+        return sources
 
     def generate(self, state) -> Answer:
         """按检索分数阈值筛选证据，并生成、校验最终答案。
@@ -138,10 +172,11 @@ class Generator:
             content, generation_usage = self.completion(SYSTEM, {
                 "question": request.question, "summary": request.summary,
                 "history": [turn.model_dump() for turn in request.history],
-                "sources": [hit.chunk.model_dump() for hit in hits],
+                "sources": self.build_sources(hits),
             })
             usage = {k: usage.get(k, 0) + v for k, v in generation_usage.items()}
-            result = self.validate_answer(ModelAnswer.model_validate_json(content), hits)
+            cleaned = self._strip_json_fence(content)
+            result = self.validate_answer(ModelAnswer.model_validate_json(cleaned), hits)
         result.usage = usage
         return result
 

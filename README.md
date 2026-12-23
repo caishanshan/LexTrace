@@ -1,15 +1,31 @@
 # LexTrace（法溯）
 
+![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-0.115%2B-009688?logo=fastapi&logoColor=white)
+![Angular](https://img.shields.io/badge/Angular-19-DD0031?logo=angular&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)
+![Tests](https://img.shields.io/badge/pytest-12%20passed-0f6b58)
+
 面向法律法规与企业制度的**可溯源、可评测、防幻觉** RAG 问答系统。
 
 系统将文档按章节/条款切分为带 `doc_id / chapter / clause / page / effective_date` 元数据的文本块，经混合检索与重排后才交给 LLM 生成答案；模型只能引用本次召回结果中的 `chunk_id`，遇到低检索分数、证据不足或非法引用时自动拒答。
+
+## 界面预览
+
+### 问答与条款原文溯源
+
+![LexTrace Workspace](./docs/lex-trace.png)
+
+### 低相关度 / 证据不足自动拒答
+
+![LexTrace Refusal](./docs/refusal.png)
 
 ---
 
 ## 核心特性
 
-- **条款级切分与元数据溯源**：按 `第X章` / `第X条` 及 Markdown 标题结构切分，长条款 450 字滑窗、60 字重叠，支持 MD / TXT / 文本型 PDF / DOCX。
-- **双路召回 + 融合 + 重排**：中文双字滑窗 BM25（保留条款号特征）+ Chroma 向量召回，使用 RRF（`k=60`）融合候选，并在真实模式下通过 CrossEncoder 重排。
+- **条款级切分与父子上下文**：按 `第X章` / `第X条` 及 Markdown 标题结构切分，长条款 450 字滑窗、60 字重叠，并在子块上保留完整父级条款原文（`parent_text`，上限 2,000 字），命中后向 LLM 提供去重后的完整条款上下文，避免例外条款被截断；支持 MD / TXT / 文本型 PDF / DOCX。
+- **元数据预过滤 + 双路召回 + 融合 + 重排**：支持在检索前按 `doc_id`、`document_name`、`chapter`、`effective_date_from` 过滤候选范围；中文双字滑窗 BM25（保留条款号特征）+ Chroma 向量召回，使用 RRF（`k=60`）融合候选，并在真实模式下通过 CrossEncoder 重排。
 - **防幻觉与拒答机制**：约束 LLM 输出结构化 JSON，强校验 `citations` 是否全部属于召回的 `chunk_id`；检索分数低于阈值、模型标记 `insufficient=true` 或引用校验失败时统一拒答，并明确提示防提示词注入边界。
 - **可靠的工程底座**：
   - SQLite 作为元数据唯一真相源，Chroma 与 BM25 索引可重建；
@@ -37,6 +53,35 @@ flowchart LR
     G -->|合法引用 / 拒答| U
     G --> L[LLM API<br/>OpenAI 兼容]
 ```
+
+---
+
+## 核心设计决策
+
+| 设计点 | 选择 | 原因 |
+| :--- | :--- | :--- |
+| 数据源与索引 | SQLite 唯一真相源 + Chroma / BM25 可重建 | 先写 SQLite 再写向量索引，避免脏向量与跨库不一致 |
+| 中文词法检索 | 双字滑窗 BM25 + 内存缓存 | 保留条款号与专有词特征，入库时按 `doc_id` 精确失效缓存 |
+| 多路融合 | RRF（`k=60`） | 向量余弦与 BM25 分数量纲不同，基于排名融合更稳定 |
+| 长条款完整性 | 子块检索 + 父级原文（`parent_text`） | 兼顾检索粒度与回答上下文，防止例外条款被截断 |
+| 防幻觉 | JSON 结构化输出 + `chunk_id` 白名单校验 | 强约束引用必须来自本次召回，低分/非法引用统一拒答 |
+| 并发与连接 | 细粒度索引锁 + 长连接 `httpx.Client` | LLM 网络请求不阻塞上传与检索，复用 TLS 连接降低延迟 |
+
+---
+
+## API 接口一览
+
+所有接口同时挂载在根路径 `/` 与 `/api/*`（兼容 Vite/Angular 代理、Nginx 与直接 FastAPI 托管）。
+
+| 方法与路径 | 说明 |
+| :--- | :--- |
+| `GET /health` | 健康检查与当前运行模式（`demo` / `real`） |
+| `GET /documents` | 获取已入库文档列表及片段数量 |
+| `POST /documents` | 上传文档（`multipart/form-data`，支持可选 `effective_date`） |
+| `GET /documents/{doc_id}` | 查看指定文档的全部切片 |
+| `GET /chunks/{chunk_id}` | 获取单条切片原文与完整元数据 |
+| `POST /chat` | SSE 问答接口（支持 `doc_id` / `document_name` / `chapter` / `effective_date_from` 过滤） |
+| `POST /feedback` | 提交回答点赞 / 点踩反馈 |
 
 ---
 

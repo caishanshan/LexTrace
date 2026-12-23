@@ -1,63 +1,349 @@
-<main>
-  <header><small>TRACEABLE KNOWLEDGE</small>
-    <h1>每个答案，都有出处。</h1>
-    <p>{{ mode }}</p>
-  </header>
-  <div class="layout">
-    <aside>
-      <h2>知识库</h2><label class="upload">上传文档<input type="file" accept=".md,.txt,.pdf,.docx"
-          (change)="upload($any($event.target).files[0])"></label>
-      <p class="status">{{ uploadStatus }}</p><label>检索范围<select [(ngModel)]="selectedDocument">
-          <option value="">全部文档</option>
-          <option *ngFor="let document of documents" [value]="document.doc_id">{{ document.name }} · {{
-            document.chunk_count }} 片段</option>
-        </select></label>
-      <p class="hint">支持 MD、TXT、文本型 PDF 和 DOCX。</p>
-    </aside>
-    <section>
-      <h2>文档问答</h2>
-      <div class="messages">
-        <p *ngIf="!messages.length" class="hint">先上传文档，再尝试提问：“差旅报销需要哪些材料？”</p>
-        <article *ngFor="let message of messages" [class.user]="message.role === 'user'" class="message"><b>{{
-            message.role === 'user' ? '你' : '助手' }}</b>
-          <p>{{ message.text }}</p>
-          <ng-container *ngIf="message.result as result">
-            <button
-              *ngFor="let citation of result.citations" class="citation" (click)="showSource(citation)">{{
-              citation.document_name }} / {{ citation.clause || citation.chapter || '正文' }} / 逻辑页 {{ citation.page
-              }}
-            </button>
-            <div class="feedback-actions" role="group" aria-label="回答反馈">
-              <button class="feedback" [class.selected]="feedbackStates[result.request_id]?.rating === 'up'"
-                [disabled]="feedbackStates[result.request_id]?.submitting"
-                (click)="feedback(result, 'up')">
-                {{ feedbackStates[result.request_id]?.rating === 'up' ? '✓ 有帮助' : '有帮助' }}
-              </button>
-              <button class="feedback" [class.selected]="feedbackStates[result.request_id]?.rating === 'down'"
-                [disabled]="feedbackStates[result.request_id]?.submitting"
-                (click)="feedback(result, 'down')">
-                {{ feedbackStates[result.request_id]?.rating === 'down' ? '✓ 需改进' : '需改进' }}
-              </button>
-              <span *ngIf="feedbackStates[result.request_id]?.submitting" class="feedback-status" role="status">正在提交…</span>
-              <span *ngIf="feedbackStates[result.request_id]?.error as feedbackError" class="feedback-error" role="alert">{{ feedbackError }}</span>
-            </div>
-          </ng-container>
-        </article>
+<div class="shell">
+  <!-- Top App Bar -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none">
+          <path d="M5 4h6v16H5V4Zm8 8h6v8h-6v-8Z" fill="currentColor" />
+        </svg>
       </div>
-      <form (ngSubmit)="ask()"><label for="question">你的问题</label><textarea id="question" name="question"
-          [(ngModel)]="question" maxlength="2000" placeholder="输入与知识库有关的问题…" required></textarea><button
-          [disabled]="busy">发送问题</button></form>
+      <div class="brand-text">
+        <span class="brand-name">LexTrace <span class="brand-cn">法溯</span></span>
+        <span class="brand-sub">可溯源法规与制度知识库</span>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <span class="mode-pill" [class]="'mode-pill ' + modeKind">
+        <span class="status-dot"></span>
+        {{ modeLabel }}
+      </span>
+      <span class="stat-pill" *ngIf="documents.length">
+        {{ documents.length }} 份文档 · {{ totalChunks }} 片段
+      </span>
+      <button type="button" class="btn-ghost" (click)="newConversation()" [disabled]="busy || !messages.length">
+        新对话
+      </button>
+    </div>
+  </header>
+
+  <!-- Main 3-Column Workspace -->
+  <div class="workspace" [class.has-source]="!!source">
+    <!-- Left Sidebar: Knowledge Base -->
+    <aside class="panel sidebar">
+      <div class="panel-head">
+        <h2>知识库</h2>
+        <span class="badge-muted">{{ documents.length }}</span>
+      </div>
+
+      <!-- Group 1: Upload New Document -->
+      <div class="sidebar-group">
+        <div class="group-label">上传新文档</div>
+        <label
+          class="dropzone"
+          [class.dragging]="dragging"
+          [class.uploading]="uploading"
+          (dragover)="onDragOver($event)"
+          (dragleave)="onDragLeave($event)"
+          (drop)="onDrop($event)"
+        >
+          <input
+            #fileInput
+            type="file"
+            accept=".md,.txt,.pdf,.docx"
+            hidden
+            (change)="upload($any($event.target).files?.[0], fileInput)"
+          />
+          <span class="dropzone-title">{{ uploading ? '正在解析并入库…' : '点击或拖拽上传文档' }}</span>
+          <span class="dropzone-hint">支持 MD / TXT / 文本型 PDF / DOCX</span>
+        </label>
+
+        <div class="inline-field">
+          <label for="upload-date">该文档的生效日期（可选）</label>
+          <input id="upload-date" type="date" [(ngModel)]="uploadEffectiveDate" />
+        </div>
+
+        <p *ngIf="uploadStatus" class="upload-status" [class.is-error]="uploadError" role="status">
+          {{ uploadStatus }}
+        </p>
+      </div>
+
+      <div class="sidebar-divider"></div>
+
+      <!-- Group 2: Metadata Pre-filters (always visible above long doc lists) -->
+      <details class="filter-box">
+        <summary>
+          <span>高级检索过滤</span>
+          <span class="filter-dot" *ngIf="chapterFilter.trim() || effectiveDateFrom"></span>
+        </summary>
+        <div class="filter-fields">
+          <label for="chapter-filter">章节关键词</label>
+          <input
+            id="chapter-filter"
+            type="text"
+            [(ngModel)]="chapterFilter"
+            placeholder="例如：信息安全 / 劳动合同"
+          />
+          <label for="date-from">生效日期起</label>
+          <input id="date-from" type="date" [(ngModel)]="effectiveDateFrom" />
+          <button type="button" class="btn-link" *ngIf="hasActiveFilters" (click)="clearFilters()">
+            重置全部过滤条件
+          </button>
+        </div>
+      </details>
+
+      <div class="sidebar-divider"></div>
+
+      <!-- Group 3: Document Filter & List -->
+      <div class="doc-section">
+        <div class="group-label">检索范围</div>
+        <div class="doc-toolbar">
+          <input
+            type="search"
+            class="search-input"
+            [(ngModel)]="docSearch"
+            placeholder="筛选列表中的文件名…"
+            aria-label="筛选文档名"
+          />
+        </div>
+
+        <div class="doc-list" role="listbox" aria-label="检索范围">
+          <button
+            type="button"
+            class="doc-item"
+            [class.active]="selectedDocument === ''"
+            (click)="selectDocument('')"
+          >
+            <span class="doc-name">全部文档</span>
+            <span class="doc-count">{{ totalChunks }}</span>
+          </button>
+
+          <button
+            type="button"
+            class="doc-item"
+            *ngFor="let doc of filteredDocuments"
+            [class.active]="selectedDocument === doc.doc_id"
+            (click)="selectDocument(doc.doc_id)"
+            [title]="doc.name"
+          >
+            <span class="doc-name">{{ doc.name }}</span>
+            <span class="doc-count">{{ doc.chunk_count }}</span>
+          </button>
+
+          <p *ngIf="documents.length && !filteredDocuments.length" class="empty-mini">没有匹配的文档</p>
+          <p *ngIf="!documents.length" class="empty-mini">暂未上传文档</p>
+        </div>
+      </div>
+    </aside>
+
+    <!-- Center: Conversation -->
+    <section class="chat-panel">
+      <div class="message-scroll" #messageScroll>
+        <!-- Empty State -->
+        <div *ngIf="!messages.length" class="empty-chat">
+          <div class="empty-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none">
+              <path d="M5 4h6v16H5V4Zm8 8h6v8h-6v-8Z" fill="currentColor" />
+            </svg>
+          </div>
+          <h1>每个答案，都有出处</h1>
+          <p>基于条款级混合检索与引用校验，仅依据知识库原文作答；证据不足自动拒答。</p>
+          <div class="starter-grid">
+            <button
+              type="button"
+              class="starter-chip"
+              *ngFor="let item of starterQuestions"
+              (click)="useStarter(item)"
+            >
+              <span>{{ item }}</span>
+              <span class="arrow">→</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Message List -->
+        <div class="message-list" *ngIf="messages.length">
+          <article
+            *ngFor="let message of messages"
+            class="msg-row"
+            [class.is-user]="message.role === 'user'"
+          >
+            <div class="msg-card" [class.user-bubble]="message.role === 'user'" [class.error-bubble]="message.error">
+              <!-- Assistant Status Header -->
+              <div class="msg-meta" *ngIf="message.role === 'assistant' && !message.pending">
+                <span class="avatar-label">LexTrace</span>
+                <ng-container *ngIf="message.result as result">
+                  <span
+                    class="result-badge"
+                    [class.is-error]="result.reason === 'service_error'"
+                    [class.is-refused]="result.refused && result.reason !== 'service_error'"
+                    [class.is-verified]="!result.refused"
+                  >
+                    {{
+                      result.reason === 'service_error'
+                        ? '服务异常'
+                        : result.refused
+                          ? '已拒答 · ' + reasonLabel(result.reason)
+                          : '已校验引用'
+                    }}
+                  </span>
+                  <span class="score-meta" *ngIf="!result.refused && formatScore(result.confidence)">
+                    相关度 {{ formatScore(result.confidence) }}
+                  </span>
+                  <span class="score-meta" *ngIf="result.usage?.total_tokens">
+                    {{ result.usage?.total_tokens }} tokens
+                  </span>
+                </ng-container>
+              </div>
+
+              <!-- Loading State -->
+              <div *ngIf="message.pending" class="loading-row" role="status">
+                <span class="pulse-dot"></span>
+                <span>{{ stageText }}</span>
+              </div>
+
+              <!-- Body -->
+              <p *ngIf="!message.pending" class="msg-body">{{ message.text }}</p>
+
+              <!-- Citations -->
+              <ng-container *ngIf="message.result as result">
+                <div class="citations" *ngIf="result.citations.length">
+                  <button
+                    type="button"
+                    class="citation-chip"
+                    *ngFor="let citation of result.citations; let idx = index"
+                    [class.active]="source?.chunk_id === citation.chunk_id"
+                    (click)="showSource(citation, idx + 1)"
+                  >
+                    <span class="cite-num">{{ idx + 1 }}</span>
+                    <span class="cite-text">
+                      {{ citation.document_name }} · {{ citation.clause || citation.chapter || '正文' }}
+                    </span>
+                  </button>
+                </div>
+
+                <!-- Actions -->
+                <div class="msg-actions" role="group" aria-label="回答操作">
+                  <button
+                    type="button"
+                    class="action-btn"
+                    (click)="copyText(result.answer, result.request_id)"
+                  >
+                    {{ copiedRequestId === result.request_id ? '已复制' : '复制' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="action-btn"
+                    [class.selected]="feedbackStates[result.request_id]?.rating === 'up'"
+                    [disabled]="feedbackStates[result.request_id]?.submitting"
+                    (click)="feedback(result, 'up')"
+                  >
+                    {{ feedbackStates[result.request_id]?.rating === 'up' ? '✓ 有帮助' : '有帮助' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="action-btn"
+                    [class.selected-down]="feedbackStates[result.request_id]?.rating === 'down'"
+                    [disabled]="feedbackStates[result.request_id]?.submitting"
+                    (click)="feedback(result, 'down')"
+                  >
+                    {{ feedbackStates[result.request_id]?.rating === 'down' ? '✓ 需改进' : '需改进' }}
+                  </button>
+                  <span *ngIf="feedbackStates[result.request_id]?.submitting" class="feedback-note">提交中…</span>
+                  <span *ngIf="feedbackStates[result.request_id]?.error as err" class="feedback-err" role="alert">
+                    {{ err }}
+                  </span>
+                </div>
+              </ng-container>
+            </div>
+          </article>
+        </div>
+      </div>
+
+      <!-- Bottom Composer -->
+      <div class="composer-wrap">
+        <div class="active-filters" *ngIf="hasActiveFilters">
+          <span class="filter-chip" *ngIf="selectedDocSummary as doc">文档：{{ doc.name }}</span>
+          <span class="filter-chip" *ngIf="chapterFilter.trim()">章节含：{{ chapterFilter }}</span>
+          <span class="filter-chip" *ngIf="effectiveDateFrom">生效 ≥ {{ effectiveDateFrom }}</span>
+          <button type="button" class="filter-clear" (click)="clearFilters()">清除</button>
+        </div>
+
+        <form class="composer" (ngSubmit)="ask()">
+          <textarea
+            id="question"
+            name="question"
+            rows="2"
+            [(ngModel)]="question"
+            (keydown)="onComposerKeydown($event)"
+            maxlength="2000"
+            placeholder="输入问题…（Enter 发送，Shift + Enter 换行）"
+            required
+          ></textarea>
+          <button type="submit" class="send-btn" [disabled]="busy || !question.trim()">
+            {{ busy ? '处理中' : '发送' }}
+          </button>
+        </form>
+      </div>
     </section>
-    <aside>
-      <h2>引用原文</h2>
-      <div *ngIf="source as currentSource; else emptySource" class="source"><b>{{ currentSource.document_name }}</b>
-        <p>{{ currentSource.chapter }} {{ currentSource.clause }}</p><small>生效日期：{{ currentSource.effective_date ||
-          '未标注' }} · 逻辑页 {{ currentSource.page }}</small>
-        <hr>
-        <p>{{ currentSource.text }}</p>
-      </div><ng-template #emptySource>
-        <p class="hint">点击答案下方的引用，查看条款及来源。</p>
+
+    <!-- Right Inspector: Source Preview -->
+    <aside class="panel inspector">
+      <div class="panel-head">
+        <h2>
+          原文溯源
+          <span class="badge-accent" *ngIf="sourceIndex">#{{ sourceIndex }}</span>
+        </h2>
+        <div class="inspector-actions" *ngIf="source as cur">
+          <button type="button" class="btn-ghost-sm" (click)="copyText(cur.parent_text || cur.text)">
+            {{ sourceCopied ? '已复制' : '复制' }}
+          </button>
+          <button type="button" class="btn-ghost-sm" (click)="closeSource()" aria-label="关闭原文">×</button>
+        </div>
+      </div>
+
+      <div *ngIf="source as currentSource; else emptySource" class="source-view">
+        <div class="source-title">{{ currentSource.document_name }}</div>
+        <div class="meta-grid">
+          <div class="meta-cell">
+            <span>章节</span>
+            <strong>{{ currentSource.chapter || '未标注' }}</strong>
+          </div>
+          <div class="meta-cell">
+            <span>条款</span>
+            <strong>{{ currentSource.clause || '正文' }}</strong>
+          </div>
+          <div class="meta-cell">
+            <span>生效日期</span>
+            <strong>{{ currentSource.effective_date || '未标注' }}</strong>
+          </div>
+          <div class="meta-cell">
+            <span>逻辑页</span>
+            <strong>第 {{ currentSource.page }} 页</strong>
+          </div>
+        </div>
+
+        <div class="source-block">
+          <div class="source-block-label">
+            {{ currentSource.parent_text ? '命中条款（完整父级上下文）' : '引用原文片段' }}
+          </div>
+          <p class="source-text">{{ currentSource.parent_text || currentSource.text }}</p>
+        </div>
+
+        <div class="source-block" *ngIf="currentSource.parent_text">
+          <div class="source-block-label">实际召回子块</div>
+          <p class="source-text is-sub">{{ currentSource.text }}</p>
+        </div>
+
+        <div class="source-id">ID: {{ currentSource.chunk_id }}</div>
+      </div>
+
+      <ng-template #emptySource>
+        <div class="empty-source">
+          <div class="empty-source-box">§</div>
+          <p>点击回答下方的引用标签，即可在此查看对应条款原文与完整元数据。</p>
+        </div>
       </ng-template>
     </aside>
   </div>
-</main>
+</div>
