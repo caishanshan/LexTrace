@@ -4,6 +4,7 @@ import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Annotated
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import StreamingResponse
@@ -30,7 +31,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         retriever = await run_in_threadpool(Retriever, settings, store)
         app.state.store, app.state.retriever = store, retriever
         app.state.generator = Generator(settings, retriever)
-        yield
+        try:
+            yield
+        finally:
+            app.state.generator.close()
 
     app = FastAPI(title="可溯源知识库问答", version="0.1.0", lifespan=lifespan)
 
@@ -43,7 +47,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return app.state.store.documents()
 
     @app.post("/documents", status_code=201)
-    async def upload(file: UploadFile = File(...), effective_date: str = Form("")):
+    async def upload(file: Annotated[UploadFile, File()], effective_date: Annotated[str, Form()] = ""):
         try:
             content = await file.read(settings.max_upload_mb * 1024 * 1024 + 1)
         finally:
@@ -59,9 +63,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise HTTPException(422, "文档解析失败，请检查格式、编码或是否需要 OCR") from exc
 
         def ingest():
+            # SQLite 作为元数据唯一来源先落盘；向量索引失败时重启或重试可从 SQLite 重建。
             with lock:
-                app.state.retriever.index(chunks)
                 app.state.store.upsert(chunks)
+                app.state.retriever.index(chunks)
         try:
             await run_in_threadpool(ingest)
         except Exception as exc:
@@ -96,9 +101,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         def generate():
             start = time.monotonic()
             yield event("status", {"stage": "retrieving", "mode": settings.app_mode})
-            # 校验完整结构化结果后再发送，避免无效引用答案提前显示。
-            with lock:
-                result = app.state.generator.answer(body)
+            # 校验完整结构化结果后再发送，避免无效引用答案提前显示；
+            # 不在此处持有全局入库锁，避免 LLM 网络耗时阻塞其他请求。
+            result = app.state.generator.answer(body)
             yield event("answer", result.model_dump())
             yield event("done", {"request_id": result.request_id})
             logger.info("chat request_id=%s mode=%s refused=%s latency_ms=%d usage=%s",

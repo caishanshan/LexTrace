@@ -26,7 +26,12 @@ class Generator:
             retriever: 用于召回相关文档片段的检索器。
         """
         self.settings, self.retriever = settings, retriever
+        self.client = httpx.Client(timeout=60)
         self.chain = RunnableLambda(self.retrieve) | RunnableLambda(self.generate)
+
+    def close(self) -> None:
+        """释放复用的 HTTP 客户端连接池。"""
+        self.client.close()
 
     def completion(self, system: str, payload: dict) -> tuple[str, dict]:
         """调用兼容 OpenAI Chat Completions 协议的接口并提取用量。
@@ -38,17 +43,16 @@ class Generator:
         Returns:
             模型返回的文本和 token 用量字典。
         """
-        with httpx.Client(timeout=60) as client:
-            response = client.post(
-                self.settings.llm_base_url.rstrip("/") + "/chat/completions",
-                headers={"Authorization": f"Bearer {self.settings.llm_api_key}"},
-                json={"model": self.settings.llm_model, "temperature": 0,
-                      "response_format": {"type": "json_object"},
-                      "messages": [{"role": "system", "content": system},
-                                   {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]},
-            )
-            response.raise_for_status()
-            body = response.json()
+        response = self.client.post(
+            self.settings.llm_base_url.rstrip("/") + "/chat/completions",
+            headers={"Authorization": f"Bearer {self.settings.llm_api_key}"},
+            json={"model": self.settings.llm_model, "temperature": 0,
+                  "response_format": {"type": "json_object"},
+                  "messages": [{"role": "system", "content": system},
+                               {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}]},
+        )
+        response.raise_for_status()
+        body = response.json()
         usage = {k: int(body.get("usage", {}).get(k) or 0)
                  for k in ("prompt_tokens", "completion_tokens", "total_tokens")}
         return body["choices"][0]["message"]["content"], usage

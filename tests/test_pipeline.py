@@ -50,7 +50,7 @@ def test_api_upload_sse_source_feedback(tmp_path):
     with TestClient(create_app(settings(tmp_path))) as client:
         assert client.get('/health').json()['mode'] == 'demo'
         assert client.get('/').status_code == 200
-        fixture = Path("examples/示例内部制度.md").read_bytes()
+        fixture = Path("examples/internal_company_policies.md").read_bytes()
         response = client.post('/documents', files={'file': ('制度.md', fixture)})
         assert response.status_code == 201
         doc_id = response.json()['doc_id']
@@ -75,3 +75,45 @@ def test_real_mode_requires_key(tmp_path):
     import pytest
     with pytest.raises(ValueError):
         Settings(_env_file=None, app_mode="real", llm_api_key="", data_dir=tmp_path)
+
+
+def test_bm25_cache_reused_and_invalidated_on_ingest(tmp_path, monkeypatch):
+    import app.retrieval as retrieval_mod
+
+    build_calls = 0
+    real_bm25 = retrieval_mod.BM25Okapi
+
+    def counting_bm25(corpus):
+        nonlocal build_calls
+        build_calls += 1
+        return real_bm25(corpus)
+
+    monkeypatch.setattr(retrieval_mod, "BM25Okapi", counting_bm25)
+
+    config = settings(tmp_path)
+    store = Store(tmp_path)
+    chunks_a = split_document("制度A.md", "第一条 差旅报销须提供发票".encode())
+    store.upsert(chunks_a)
+    retriever = Retriever(config, store)
+
+    assert retriever.search("差旅报销")
+    assert retriever.search("发票")
+    assert build_calls == 1
+
+    chunks_b = split_document("制度B.md", "第二条 信息泄露应在一小时内报告".encode())
+    store.upsert(chunks_b)
+    retriever.index(chunks_b)
+
+    hits = retriever.search("信息泄露")
+    assert build_calls == 2
+    assert any(h.chunk.document_name == "制度B.md" for h in hits)
+
+
+def test_generator_reuses_and_closes_http_client(tmp_path):
+    config = settings(tmp_path)
+    store = Store(tmp_path)
+    retriever = Retriever(config, store)
+    generator = Generator(config, retriever)
+    assert not generator.client.is_closed
+    generator.close()
+    assert generator.client.is_closed

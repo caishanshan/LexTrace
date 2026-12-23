@@ -1,13 +1,15 @@
+import itertools
 import math
 import re
+import threading
 from collections import defaultdict
+from dataclasses import dataclass
 
 from rank_bm25 import BM25Okapi
 
 from app.config import Settings
 from app.schemas import Chunk, Hit
 from app.storage import Store
-
 
 DEMO_STOPWORDS = {
     "是否", "可以", "能够", "需要", "哪些", "什么", "如何", "怎么", "多少",
@@ -45,7 +47,7 @@ def demo_relevance(question: str, text: str) -> float:
 
     coverage = len(overlap) / max(1, len(query_set))
     phrase_matches = sum(
-        1 for left, right in zip(question_tokens, question_tokens[1:])
+        1 for left, right in itertools.pairwise(question_tokens)
         if any(
             document_tokens[index] == left and document_tokens[index + 1] == right
             for index in range(len(document_tokens) - 1)
@@ -72,6 +74,13 @@ def rrf(rankings: list[list[str]], k: int = 60) -> list[str]:
     return sorted(scores, key=lambda key: (-scores[key], key))
 
 
+@dataclass
+class _BM25Index:
+    chunks: list[Chunk]
+    by_id: dict[str, Chunk]
+    bm25: BM25Okapi
+
+
 class Retriever:
     def __init__(self, settings: Settings, store: Store):
         """初始化检索器，并在真实模式加载模型、向量库及已有索引。
@@ -81,6 +90,8 @@ class Retriever:
             store: 保存规范文本块的持久化存储。
         """
         self.settings, self.store = settings, store
+        self._lock = threading.RLock()
+        self._bm25_cache: dict[str | None, _BM25Index] = {}
         self.encoder = self.reranker = self.collection = None
         if settings.app_mode == "real":
             import chromadb
@@ -92,26 +103,61 @@ class Retriever:
             ).get_or_create_collection("regulations")
             self.index(store.chunks())
 
+    def invalidate_cache(self, doc_ids: set[str] | None = None) -> None:
+        """使内存中的 BM25 索引缓存失效，供下次检索按需重建。"""
+        with self._lock:
+            if doc_ids is None:
+                self._bm25_cache.clear()
+                return
+            self._bm25_cache.pop(None, None)
+            for doc_id in doc_ids:
+                self._bm25_cache.pop(doc_id, None)
+
+    def _get_bm25_index(self, doc_id: str | None) -> _BM25Index | None:
+        """获取或构建指定范围（全量或单文档）的内存 BM25 索引。"""
+        with self._lock:
+            cached = self._bm25_cache.get(doc_id)
+            if cached is not None:
+                return cached
+            chunks = self.store.chunks(doc_id)
+            if not chunks:
+                return None
+            corpus = [tokens(c.text) or ["_"] for c in chunks]
+            index = _BM25Index(
+                chunks=chunks,
+                by_id={c.chunk_id: c for c in chunks},
+                bm25=BM25Okapi(corpus),
+            )
+            self._bm25_cache[doc_id] = index
+            return index
+
     def index(self, chunks: list[Chunk]):
-        """将文本块编码为向量并写入 Chroma 向量集合。
+        """将文本块编码为向量并写入 Chroma 向量集合，同时失效 BM25 缓存。
 
         Args:
             chunks: 需要新增或更新向量索引的文本块。
 
         Returns:
-            None。若当前不是向量检索模式或输入为空，则不执行写入。
+            None。若输入为空，则不执行写入。
         """
-        if self.collection is None or not chunks:
+        if not chunks:
             return
-        # 小批量避免超出 Chroma 单次写入限制。
-        for start in range(0, len(chunks), 64):
-            batch = chunks[start:start + 64]
-            vectors = self.encoder.encode([c.text for c in batch], normalize_embeddings=True)
-            self.collection.upsert(
-                ids=[c.chunk_id for c in batch], embeddings=vectors.tolist(),
-                documents=[c.text for c in batch],
-                metadatas=[{"doc_id": c.doc_id} for c in batch],
-            )
+        doc_ids = {c.doc_id for c in chunks}
+        try:
+            if self.collection is None:
+                return
+            with self._lock:
+                # 小批量避免超出 Chroma 单次写入限制。
+                for start in range(0, len(chunks), 64):
+                    batch = chunks[start:start + 64]
+                    vectors = self.encoder.encode([c.text for c in batch], normalize_embeddings=True)
+                    self.collection.upsert(
+                        ids=[c.chunk_id for c in batch], embeddings=vectors.tolist(),
+                        documents=[c.text for c in batch],
+                        metadatas=[{"doc_id": c.doc_id} for c in batch],
+                    )
+        finally:
+            self.invalidate_cache(doc_ids)
 
     def search(self, question: str, doc_id: str | None = None,
                variant: str = "rerank") -> list[Hit]:
@@ -125,23 +171,24 @@ class Retriever:
         Returns:
             按最终相关性排序、最多包含 ``top_n`` 个结果的命中列表。
         """
-        chunks = self.store.chunks(doc_id)
-        if not chunks:
+        index = self._get_bm25_index(doc_id)
+        if index is None:
             return []
+        chunks, by_id = index.chunks, index.by_id
         query = tokens(question)
-        corpus = [tokens(c.text) or ["_"] for c in chunks]
-        scores = BM25Okapi(corpus).get_scores(query)
+        with self._lock:
+            scores = index.bm25.get_scores(query)
         lexical = [chunks[i].chunk_id for i in sorted(
             range(len(chunks)), key=lambda i: scores[i], reverse=True
         )[:self.settings.recall_k]]
-        by_id = {c.chunk_id: c for c in chunks}
         if self.collection is not None:
             vector = self.encoder.encode(["为这个句子生成表示以用于检索相关文章：" + question],
                                          normalize_embeddings=True).tolist()
-            result = self.collection.query(
-                query_embeddings=vector, n_results=min(self.settings.recall_k, len(chunks)),
-                **({"where": {"doc_id": doc_id}} if doc_id else {}),
-            )
+            with self._lock:
+                result = self.collection.query(
+                    query_embeddings=vector, n_results=min(self.settings.recall_k, len(chunks)),
+                    **({"where": {"doc_id": doc_id}} if doc_id else {}),
+                )
             semantic = [cid for cid in result["ids"][0] if cid in by_id]
         else:
             if variant != "rerank":

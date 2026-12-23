@@ -5,6 +5,7 @@ import re
 
 from app.schemas import Chunk
 
+
 def parse_document(name: str, content: bytes) -> list[tuple[int, str]]:
     """按文件类型提取文本，返回 ``(页码, 文本)`` 列表供后续分块使用。"""
     # 从文件名获得扩展名；统一转为小写以兼容 .PDF、.Docx 等命名。

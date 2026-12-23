@@ -18,7 +18,7 @@ def run():
     settings = Settings()
     store = Store(settings.data_dir)
     if not store.chunks():
-        raise SystemExit("知识库为空。请先上传 examples/示例内部制度.md，或替换评测集后上传对应语料。")
+        raise SystemExit("知识库为空。请先上传 examples/internal_company_policies.md，或替换评测集后上传对应语料。")
     retriever = Retriever(settings, store)
     generator = Generator(settings, retriever)
     rows = []

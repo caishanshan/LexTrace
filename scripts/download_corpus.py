@@ -5,6 +5,7 @@ Usage: python scripts/download_corpus.py
 from __future__ import annotations
 
 import html
+import io
 import json
 import os
 import re
@@ -13,7 +14,6 @@ import urllib.request
 from html.parser import HTMLParser
 from pathlib import Path
 
-
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "data" / "corpus" / "sources.json"
 RAW = ROOT / "data" / "corpus" / "raw"
@@ -21,7 +21,7 @@ TEXT = ROOT / "data" / "corpus" / "txt"
 
 
 class TextExtractor(HTMLParser):
-    SKIP = {"script", "style", "noscript", "svg"}
+    SKIP = frozenset({"script", "style", "noscript", "svg"})
 
     def __init__(self):
         super().__init__()
@@ -75,13 +75,13 @@ def main():
                 text = normalize_html(content)
             else:
                 from pypdf import PdfReader
-                import io
+
                 reader = PdfReader(io.BytesIO(content))
                 text = "\n".join(page.extract_text() or "" for page in reader.pages)
             txt_path.write_text(text, encoding="utf-8")
             report.append({**item, "status": "ok", "bytes": len(content), "chars": len(text)})
             print(f"  {len(text):,} chars", flush=True)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — keep downloading remaining corpus files
             report.append({**item, "status": "error", "error": str(exc)})
             print(f"  ERROR: {exc}", flush=True)
     (ROOT / "data" / "corpus" / "download-report.json").write_text(
