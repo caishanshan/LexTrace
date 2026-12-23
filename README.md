@@ -5,6 +5,7 @@
 ![Angular](https://img.shields.io/badge/Angular-19-DD0031?logo=angular&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?logo=docker&logoColor=white)
 ![Tests](https://img.shields.io/badge/pytest-12%20passed-0f6b58)
+![License](https://img.shields.io/badge/License-MIT-blue)
 
 面向法律法规与企业制度的**可溯源、可评测、防幻觉** RAG 问答系统。
 
