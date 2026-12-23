@@ -53,7 +53,6 @@ tests/               单元测试与 API 集成测试
 deploy/              Nginx 反向代理配置
 Dockerfile           多阶段构建（Angular 构建 + Python API）
 compose.yaml         API + Nginx + 持久化卷
-ROADMAP.md           项目升级与迭代路线图
 ```
 
 ---
@@ -131,27 +130,48 @@ ruff check .
 
 ## 评测
 
-先上传 `examples/internal_company_policies.md`（或替换评测集并入库对应语料），再运行：
+先运行 `python scripts/ingest_corpus.py` 入库法律法规语料（或上传 `examples/internal_company_policies.md` 使用默认评测集），再运行：
 
 ```bash
-python -m evaluation.run
+# 法律语料评测（Apple Silicon 建议使用小 batch 避免 MPS OOM）
+EMBED_BATCH_SIZE=8 python -m evaluation.run \
+  --dataset evaluation/legal_questions.jsonl \
+  --output evaluation/results/legal_real_report.json
 ```
 
-报告输出至 `evaluation/results/report.json`，当前包含：
-- `hit_rate`：检索命中率（Top-5）
-- `unanswerable_refusal_rate`：无答案问题的拒答率
-- `answerable_false_refusal_rate`：可回答问题的误拒答率
-- `service_errors`：链路异常数
-- `human_faithfulness`：忠实度人工标注字段（避免把模型自报置信度当作事实）
+也可通过 `.env` 或环境变量设置 `MODEL_DEVICE=cpu` 指定推理设备；启动时仅对 Chroma 中缺失的 chunk 做增量向量化。
 
-> 真实模式下 `vector / hybrid / rerank` 消融对比（含 `MRR@5`、延迟与 token 成本）见 [ROADMAP.md](./ROADMAP.md) Phase 2 计划。
+### 法律语料消融对比（40 题 / 3,213 条 chunk）
+
+评测集 [evaluation/legal_questions.jsonl](./evaluation/legal_questions.jsonl) 包含 32 条可回答题（精准条款定位、口语化改写、跨法规易混淆）和 8 条应拒答题（境外法规与无关问题）：
+
+| 方案 | Hit@5 | MRR@5 | 无答案拒答率 | 误拒答率 |
+| :--- | :---: | :---: | :---: | :---: |
+| `demo`（纯 BM25 基线） | `96.88%` | `92.97%` | `50.00%` (4/8) | `6.25%` (2/32) |
+| `vector`（纯向量） | `96.88%` | `84.11%` | — | — |
+| `hybrid`（BM25 + 向量 + RRF） | `96.88%` | `85.42%` | — | — |
+| `rerank`（Hybrid + CrossEncoder） | `96.88%` | **`91.25%`** | **`100.00%` (8/8)** | **`0.00%` (0/32)** |
+
+- **端到端性能与用量（`real` 模式）**：平均延迟 `4,335.7 ms`（P95 `8,084.24 ms`），平均 `1,469.92` tokens/次，`service_errors = 0`。
+- **关键观察**：
+  - `Hit@5` 相同但 `MRR@5` 拉开了差距：从纯向量 `0.841` → RRF 融合 `0.854` → CrossEncoder 重排 `0.913`（**+7.14 个百分点**）。
+  - 纯 BM25 容易被“隐私 / 罚款 / 劳动”等共享词误触发，导致境外法规题拒答率仅 `50%`；真实模式结合重排阈值与 LLM 判定后，无答案拒答率提升至 `100%`，误拒答率为 `0%`。
+
+### 典型 Bad Case 分析
+
+- **问题**：`大数据杀熟在法律上有没有被禁止？`（口语化改写）
+- **预期来源**：`personal_information_protection_law.txt` 第二十四条（“不得对个人在交易价格等交易条件上实行不合理的差别待遇”）
+- **实际召回**：`network_data_security_regulation.txt` 第四十六条（`vector / hybrid / rerank` 均未命中预期）
+- **根因与改进方向**：法条正文不出现“大数据杀熟”这一俗称，存在口语与法律术语间的 vocabulary mismatch，后续可通过 Query 改写 / 术语扩展或父子条款上下文进一步优化。
+
+报告同时保留 `human_faithfulness` 人工标注字段，避免把模型自报置信度当作答案忠实度。
 
 ---
 
 ## 当前边界与后续计划
 
-当前为单机可溯源 RAG 框架，暂未实现登录与权限隔离、扫描件 OCR、异步任务队列以及真正的 LLM token 流式输出。后续迭代计划见 [ROADMAP.md](./ROADMAP.md)：
+当前为单机可溯源 RAG 框架，暂未实现登录与权限隔离、扫描件 OCR、异步任务队列以及真正的 LLM token 流式输出。后续迭代计划：
 
-1. 修复 `hybrid` 分支打分口径，补充 `MRR@5`、延迟与 token 统计，完成 20 份法律法规语料的真实模式消融评测；
-2. 落地父子条款上下文 + 元数据预过滤（或 Corrective RAG 查询自纠错）；
-3. 增强前端引用定位与原文高亮展示。
+1. 落地父子条款上下文 + 元数据预过滤，或针对口语化 Bad Case 引入 Query 改写 / 术语扩展；
+2. 增强前端引用定位与原文高亮展示；
+3. 引入自动化 `faithfulness` 评测（如 RAGAS）并与人工抽检结果对齐。

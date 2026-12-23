@@ -57,6 +57,15 @@ def demo_relevance(question: str, text: str) -> float:
     return min(1.0, coverage + phrase_bonus)
 
 
+def rrf_scores(rankings: list[list[str]], k: int = 60) -> dict[str, float]:
+    """使用 Reciprocal Rank Fusion 计算候选 ID 的融合分数。"""
+    scores: dict[str, float] = defaultdict(float)
+    for ranking in rankings:
+        for rank, item in enumerate(dict.fromkeys(ranking), 1):
+            scores[item] += 1 / (k + rank)
+    return dict(sorted(scores.items(), key=lambda pair: (-pair[1], pair[0])))
+
+
 def rrf(rankings: list[list[str]], k: int = 60) -> list[str]:
     """使用 Reciprocal Rank Fusion 合并多个候选 ID 排名。
 
@@ -67,11 +76,7 @@ def rrf(rankings: list[list[str]], k: int = 60) -> list[str]:
     Returns:
         按融合分数从高到低排列的去重候选 ID 列表。
     """
-    scores: dict[str, float] = defaultdict(float)
-    for ranking in rankings:
-        for rank, item in enumerate(dict.fromkeys(ranking), 1):
-            scores[item] += 1 / (k + rank)
-    return sorted(scores, key=lambda key: (-scores[key], key))
+    return list(rrf_scores(rankings, k=k))
 
 
 @dataclass
@@ -96,12 +101,16 @@ class Retriever:
         if settings.app_mode == "real":
             import chromadb
             from sentence_transformers import CrossEncoder, SentenceTransformer
-            self.encoder = SentenceTransformer(settings.embedding_model)
-            self.reranker = CrossEncoder(settings.reranker_model)
+            device = settings.model_device or None
+            self.encoder = SentenceTransformer(settings.embedding_model, device=device)
+            self.reranker = CrossEncoder(settings.reranker_model, device=device)
             self.collection = chromadb.PersistentClient(
                 path=str(settings.data_dir / "chroma")
             ).get_or_create_collection("regulations")
-            self.index(store.chunks())
+            existing_ids = set(self.collection.get(include=[])["ids"])
+            missing = [c for c in store.chunks() if c.chunk_id not in existing_ids]
+            if missing:
+                self.index(missing)
 
     def invalidate_cache(self, doc_ids: set[str] | None = None) -> None:
         """使内存中的 BM25 索引缓存失效，供下次检索按需重建。"""
@@ -147,10 +156,16 @@ class Retriever:
             if self.collection is None:
                 return
             with self._lock:
-                # 小批量避免超出 Chroma 单次写入限制。
-                for start in range(0, len(chunks), 64):
-                    batch = chunks[start:start + 64]
-                    vectors = self.encoder.encode([c.text for c in batch], normalize_embeddings=True)
+                batch_size = self.settings.embed_batch_size
+                # 小批量编码，避免 MPS / 小显存设备 OOM 及超出 Chroma 单次写入限制。
+                for start in range(0, len(chunks), batch_size):
+                    batch = chunks[start:start + batch_size]
+                    vectors = self.encoder.encode(
+                        [c.text for c in batch],
+                        batch_size=batch_size,
+                        normalize_embeddings=True,
+                        show_progress_bar=False,
+                    )
                     self.collection.upsert(
                         ids=[c.chunk_id for c in batch], embeddings=vectors.tolist(),
                         documents=[c.text for c in batch],
@@ -171,6 +186,8 @@ class Retriever:
         Returns:
             按最终相关性排序、最多包含 ``top_n`` 个结果的命中列表。
         """
+        if variant not in {"vector", "hybrid", "rerank"}:
+            raise ValueError(f"不支持的检索方案: {variant}")
         index = self._get_bm25_index(doc_id)
         if index is None:
             return []
@@ -181,28 +198,47 @@ class Retriever:
         lexical = [chunks[i].chunk_id for i in sorted(
             range(len(chunks)), key=lambda i: scores[i], reverse=True
         )[:self.settings.recall_k]]
+        semantic: list[str] = []
+        semantic_scores: dict[str, float] = {}
         if self.collection is not None:
             vector = self.encoder.encode(["为这个句子生成表示以用于检索相关文章：" + question],
                                          normalize_embeddings=True).tolist()
             with self._lock:
                 result = self.collection.query(
-                    query_embeddings=vector, n_results=min(self.settings.recall_k, len(chunks)),
+                    query_embeddings=vector,
+                    n_results=min(self.settings.recall_k, len(chunks)),
+                    include=["distances"],
                     **({"where": {"doc_id": doc_id}} if doc_id else {}),
                 )
-            semantic = [cid for cid in result["ids"][0] if cid in by_id]
+            distances = (result.get("distances") or [[]])[0]
+            for pos, cid in enumerate(result["ids"][0]):
+                if cid in by_id:
+                    semantic.append(cid)
+                    dist = float(distances[pos]) if pos < len(distances) else 0.0
+                    semantic_scores[cid] = 1.0 / (1.0 + max(0.0, dist))
+        elif variant != "rerank":
+            raise ValueError("demo 模式不支持真实向量/混合检索对比")
+        if variant == "vector":
+            candidates = semantic[:self.settings.recall_k]
+            relevance = [semantic_scores.get(cid, 0.0) for cid in candidates]
         else:
-            if variant != "rerank":
-                raise ValueError("demo 模式不支持真实向量/混合检索对比")
-            semantic = []
-        candidates = semantic if variant == "vector" else rrf([semantic, lexical])
-        candidates = candidates[:self.settings.recall_k]
+            fused = rrf_scores([semantic, lexical])
+            candidates = list(fused)[:self.settings.recall_k]
+            if not candidates:
+                return []
+            if variant == "hybrid":
+                relevance = [fused[cid] for cid in candidates]
+            elif self.reranker is not None:
+                logits = self.reranker.predict(
+                    [(question, by_id[cid].text) for cid in candidates],
+                    batch_size=self.settings.embed_batch_size,
+                    show_progress_bar=False,
+                )
+                relevance = [1 / (1 + math.exp(-max(-60, min(60, float(s))))) for s in logits]
+            else:
+                relevance = [demo_relevance(question, by_id[cid].text) for cid in candidates]
         if not candidates:
             return []
-        if self.reranker is not None and variant == "rerank":
-            logits = self.reranker.predict([(question, by_id[cid].text) for cid in candidates])
-            relevance = [1 / (1 + math.exp(-max(-60, min(60, float(s))))) for s in logits]
-        else:
-            relevance = [demo_relevance(question, by_id[cid].text) for cid in candidates]
         hits = [Hit(chunk=by_id[cid], score=score) for cid, score in zip(candidates, relevance)]
         if variant == "rerank":
             hits.sort(key=lambda hit: hit.score, reverse=True)

@@ -14,6 +14,8 @@ class Settings(BaseSettings):
     llm_model: str = "deepseek-chat"
     embedding_model: str = "BAAI/bge-small-zh-v1.5"
     reranker_model: str = "BAAI/bge-reranker-base"
+    model_device: str = ""
+    embed_batch_size: int = Field(default=16, ge=1, le=256)
     demo_threshold: float = Field(default=0.3, ge=0, le=1)
     rerank_threshold: float = Field(default=0.5, ge=0, le=1)
     recall_k: int = Field(default=20, ge=1, le=100)

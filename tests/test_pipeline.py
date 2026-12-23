@@ -117,3 +117,60 @@ def test_generator_reuses_and_closes_http_client(tmp_path):
     assert not generator.client.is_closed
     generator.close()
     assert generator.client.is_closed
+
+
+def test_retrieval_variant_scoring_and_validation(tmp_path):
+    import pytest
+
+    from app.retrieval import rrf_scores
+
+    fused = rrf_scores([["a", "b"], ["b", "c"]], k=60)
+    assert fused["b"] == pytest.approx(1 / 62 + 1 / 61)
+    assert next(iter(fused)) == "b"
+
+    config = settings(tmp_path)
+    store = Store(tmp_path)
+    chunks = split_document("法典.md", "第一条 个人信息泄露须及时通知\n第二条 试用期不得超过六个月".encode())
+    store.upsert(chunks)
+    retriever = Retriever(config, store)
+
+    class _FakeVector:
+        def tolist(self):
+            return [[0.1, 0.2]]
+
+    class _FakeEncoder:
+        def encode(self, texts, normalize_embeddings=True):
+            return _FakeVector()
+
+    class _FakeCollection:
+        def query(self, query_embeddings, n_results, include, **kwargs):
+            assert include == ["distances"]
+            return {"ids": [[chunks[1].chunk_id, chunks[0].chunk_id]], "distances": [[0.25, 1.0]]}
+
+    retriever.encoder = _FakeEncoder()
+    retriever.collection = _FakeCollection()
+
+    vec_hits = retriever.search("个人信息泄露", variant="vector")
+    assert vec_hits[0].chunk.chunk_id == chunks[1].chunk_id
+    assert vec_hits[0].score == pytest.approx(1 / 1.25)
+
+    hybrid_hits = retriever.search("个人信息泄露", variant="hybrid")
+    expected_fused = rrf_scores([
+        [chunks[1].chunk_id, chunks[0].chunk_id],
+        [chunks[0].chunk_id, chunks[1].chunk_id],
+    ])
+    assert hybrid_hits[0].score == pytest.approx(expected_fused[hybrid_hits[0].chunk.chunk_id])
+
+    with pytest.raises(ValueError):
+        retriever.search("个人信息泄露", variant="unknown")
+
+
+def test_evaluation_metrics_helpers():
+    from evaluation.run import percentile, reciprocal_rank
+
+    expected = {("doc.txt", "第十条")}
+    assert reciprocal_rank([("doc.txt", "第十条"), ("other.txt", "第一条")], expected) == 1.0
+    assert reciprocal_rank([("other.txt", "第一条"), ("doc.txt", "第十条")], expected) == 0.5
+    assert reciprocal_rank([("other.txt", "第一条")], expected) == 0.0
+    assert percentile([10, 20, 30, 40, 50], 0.95) == 50
+    assert percentile([], 0.95) is None
